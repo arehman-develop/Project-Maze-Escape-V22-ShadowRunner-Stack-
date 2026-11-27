@@ -1,0 +1,12 @@
+{
+ "frame": 128,
+ "run": 12,
+ "idle": 10,
+ "ground_y": 108,
+ "rows": {
+  "down": 0,
+  "up": 1,
+  "right": 2
+ },
+ "version": "V22"
+}

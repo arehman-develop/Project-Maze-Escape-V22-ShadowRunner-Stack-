@@ -1,0 +1,85 @@
+MAZE ESCAPE V20 - PHASE 2 INSTRUCTIONS  (for the next developer)
+=================================================================
+
+WHERE PHASE 1 STOPS
+-------------------
+Time 24.4 s  (intro_v20_timeline.PHASE1_END).  At that instant:
+  * Scene 2 (Haunted Castle) is fully revealed. Camera = zoom 1.0, focus (640,360) in the 1280x720 menu painting,
+    i.e. EXACTLY the Main Menu's castle framing (test-enforced).
+  * Storm clouds are rolling, purple aura is at ~peak, the castle portal glows, exposure is 0.80.
+  * The last lightning strike (the climactic bolt on the central spire) happened at 23.15-23.40 s.
+  * Nothing of the Shadow Warrior, energy awakening, explosion or final title exists yet.
+Then a TEMPORARY 0.8 s fade-to-black (24.4 -> 25.2 = DURATION) hands over to the Main Menu.  Phase 2 deletes that exit.
+
+PHASE 2 TASKS (not started): Shadow Warrior reveal, energy awakening, explosion, final title.
+
+STEP 1 - EXTEND THE TIMELINE   (intro_v20_timeline.py)
+  a. Keep PHASE1_END = 24.4 as the boundary.  Add Phase 2 constants after it, e.g. T_WARRIOR, T_AWAKEN2, T_BLAST, T_TITLE...
+  b. Redefine  DURATION = <end of Phase 2> + EXIT_FADE  (EXIT_FADE stays the final fade-to-black before the menu).
+     Everything that references DURATION follows automatically: intro.py (self.duration, module DURATION),
+     exit_fade(t), the tests.  exit_fade() is currently  smooth((t - PHASE1_END)/EXIT_FADE)  ->  change it to
+     smooth((t - (DURATION - EXIT_FADE))/EXIT_FADE).   <-- the ONE line that "closes the door" of Phase 1.
+  c. scene_name(): the final branch returns "phase1_exit" -> replace by the Phase 2 scene names.
+  d. The Phase 1 curves are safe to run past 24.4: castle_camera() holds (1.0, 640, 360); castle_exposure() saturates at
+     0.80; aura() keeps breathing; castle_mix() = 1.  Add NEW rows to LIGHTNING after 23.40 for new strikes
+     (same tuple format: time, strength, sound "a"/"b"/"roll", bolt index or -1, thunder delay).  THUNDER_CUES and
+     FLASH_TIMES are derived automatically.  New bolt geometry goes in intro_v20_cinematic.BOLTS (index = bolt column).
+  e. tests/test_intro_v20_phase1.py has assertions that pin Phase 1 as the END of the intro
+     (test_phase1_bounds_and_order: DURATION - PHASE1_END < 1.5; test_stops_after_the_castle_reveal; scene_name checks;
+     test_castle_reveal_is_visible_at_the_stopping_point: frame at DURATION must be black).  Update them deliberately -
+     keep the PHASE1_END ones (castle framing, cues before PHASE1_END), change the "intro ends here" ones.
+
+STEP 2 - RENDERER HOOKS   (intro_v20_cinematic.py, class Phase1Cinematic; consider renaming to Cinematic20)
+  * draw(surf, t, q) is a pure function of t (+ particle state advanced by update()).  The compositing order is:
+    scene (maze | castle | swap) -> _draw_cloud_cover -> _draw_motes -> vignette -> letterbox -> black fade.
+  * Scene 2 is drawn by _draw_castle(dst, t, q).  Add Phase 2 layers INSIDE it, after the aura / before the bolts, using
+    the helper  to_screen(src_x, src_y)  (maps 1280x720 painting coordinates to the screen - it already follows the
+    camera, shake included).  Landmarks already defined: CASTLE_C, PORTAL, SPIRE_TOP.
+  * Light sprites: Light / glow_surface from intro_cinematic (pre-darkened additive levels).  Existing ones you can reuse:
+    self.g_aura, g_portal, g_beam, g_flash, g_violet, g_white.
+  * Respect the quality tiers q = 0,1,2 (intro.py drops a tier when frames take > 15.5 ms for 0.5 s).
+  * Letterbox: 40 px bars fade in at 0.4-1.4 s and stay.  Remove/animate them in Phase 2 if the title needs the full frame
+    (TL.letterbox(t)).
+
+STEP 3 - SHADOW WARRIOR
+  * Asset (already in the project, DO NOT regenerate): assets/images/shadow_warrior.png + shadow_warrior.json.
+  * Class: menu_character.ShadowWarrior  (update(dt), draw(surf), .ok, .origin, .canvas, .rect).  It is the same animated
+    hero as the Main Menu (cloak loop, aura, bloom, magic circle, flames, motes) and draws only inside self.rect, anchored
+    at origin = (WIDTH - CANVAS_W, TOP) (menu position, right side).
+  * Working V19 example: intro_cinematic.Cinematic._load_warrior() (loads it, tolerates failure -> None) and
+    intro_cinematic.Cinematic._draw_warrior() (alpha fade via intro_timeline.hero_alpha, ground glow, dissolve).
+    Copy the pattern; do not modify menu_character.py.
+  * Suggested staging: lightning strike near the castle gate -> warrior silhouette appears in the portal light ->
+    steps out onto the dais (the menu backdrop already paints the glowing circular dais at the bottom centre).
+
+STEP 4 - ENERGY AWAKENING / EXPLOSION / FINAL TITLE
+  * Final title: V19 already has the full logo pipeline - assets/intro/logo_main.png, logo_main_mask.png, logo_glow.png,
+    logo_sub.png, logo_sub_mask.png, built by intro_cinematic.Cinematic._build_logo() and drawn with a light sweep and the
+    tagline by Cinematic._draw_title() / _draw_tagline() (timing: T_FLASH, T_SUB in intro_timeline.py).  Reuse the assets and port the drawing logic.
+  * The white-flash "impact" in V19 is intro_timeline.flash_amount() / T_FLASH = 8.30 s.  Port the same shape for the
+    explosion.  Remember to hand-pick strikes/thunder to land on the beat.
+  * Energy: the maze energy of Scene 1 is a motif you can echo (magenta heart glow = same colour as the castle portal).
+
+STEP 5 - AUDIO
+  * Score: assets/intro_v20/intro_v20_phase1.wav is generated by tools/make_intro_v20_audio.py from the timeline
+    (HEARTBEATS, 13.55 s sub boom, storm bed, choir pad swelling to the 23.15 s strike, fade 24.4 -> 25.2).
+    The score currently ENDS with that fade.  For Phase 2 extend score(): continue the pad/rumble after 24.4, add the
+    warrior / awakening / explosion / title music, and move the final fade to DURATION - EXIT_FADE.  Run:
+        python tools/make_intro_v20_audio.py
+    (needs numpy + scipy; the finished .wav ships with the project, the game does NOT need them).
+  * Thunder is NOT baked into the score.  It is played by intro.IntroScene._play_strikes() from THUNDER_CUES, using
+    lightning_a / lightning_b (assets/intro) and thunder_roll (assets/intro_v20).  Close strikes: delay 0 (crack on the flash
+    frame); distant strikes: 0.2-0.35 s later.  A test checks every cue fires within one frame of its time.
+  * Volume rules are unchanged (master x music/sfx volume, mute switches, 350 ms fade on skip).
+
+STEP 6 - VERIFY  (see "How to test" in PHASE1_HANDOFF.md)
+  python tests/test_intro_v20_phase1.py ; python tests/test_intro.py ; python tests/test_intro_v19.py
+  python tools/preview_intro_v20.py <outdir> [times...]      # frames + contact sheet
+  ALSO run on REAL pygame and measure frame times - Phase 1 was only verified on the Pillow stand-in (see Known Issues).
+
+DO NOT
+  * touch main.py, screens.py, menu_lightning.py, menu_character.py, intro_cinematic.py, intro_timeline.py (V19 fallback
+    + shared helpers; tests/test_intro_v19.py guards them).
+  * add dependencies: the game needs only pygame (numpy/scipy/Pillow are dev-tool-only).
+  * make the intro depend on a missing asset: every layer must degrade (see _load_* + `self.missing`).
+  * break: ESC/SPACE/ENTER/button skip, once-per-launch, MAZE_SKIP_INTRO / --no-intro, error -> main menu.

@@ -1,0 +1,322 @@
+"""intro.py - cinematic opening sequence for MAZE ESCAPE - THE LOST PATH  (V19: premium dark-fantasy opening).
+
+This module is the SCENE: lifecycle, skip handling, audio and the safe hand-over to the Main Menu.
+The pictures live in separate, isolated files:
+
+    intro_cinematic.py   the renderer (layers, lighting, logo, particles)
+    intro_timeline.py    timeline, camera path and audio cues (pure python)
+    assets/intro/*.png   painted artwork (tools/make_intro_art.py) - every file is optional
+
+Timeline (11.8 s, synced to the unchanged score assets/intro/intro_score.wav):
+
+    0.0 -  2.55  opening: dark screen, a spark of light becomes a glowing crystal
+    2.55 -  5.0  the crystal ignites and reveals the moonlit castle, floating ruins, chains, lightning
+    5.0 -  8.3   the maze paths light up one after another, the Shadow Warrior walks in
+    8.3 - 11.2   white flash, the metallic "MAZE ESCAPE - THE LOST PATH" logo, light sweep, tagline
+    11.2 - 11.8  fade to black, then the original Main Menu
+
+Safety rules this module follows (unchanged since the first intro):
+  * It is an ordinary Scene that main.py registers; it never touches other scenes.
+  * Any error while preparing / updating / drawing sends the player straight to the original
+    main menu.  Missing artwork or audio never raises - the intro just plays with what it has.
+  * Heavy preparation is spread over several frames; nothing blocks or sleeps.
+  * The intro is shown once per launch.  Skip: button, ESC, SPACE or ENTER.
+    Disable completely with the environment variable MAZE_SKIP_INTRO=1 or `--no-intro`.
+"""
+import os
+import random
+import sys
+import time
+import traceback
+
+import pygame
+
+from settings import WIDTH, HEIGHT, ASSETS_DIR
+from ui import Scene
+import intro_timeline as TL
+from intro_cinematic import Cinematic, _font
+
+# --------------------------------------------------------------------------- timeline (re-exported from intro_timeline)
+DURATION = TL.DURATION
+T_FLASH = TL.T_FLASH
+T_SUB = TL.T_SUB
+T_TAG = TL.T_TAG
+T_FADE = TL.T_FADE
+TAGLINE = TL.TAGLINE
+FLICKERS = TL.FLICKERS
+
+INTRO_DIR = os.path.join(ASSETS_DIR, "intro")
+SCORE_FILE = os.path.join(INTRO_DIR, "intro_score.wav")
+LIGHTNING_FILES = {"a": os.path.join(INTRO_DIR, "lightning_a.wav"), "b": os.path.join(INTRO_DIR, "lightning_b.wav")}
+BAR_H = 78
+QUALITY_TIERS = 3                      # 0 = full, 1 = fast scaler + fewer layers, 2 = minimal
+
+_played = False      # the intro runs once per launch
+
+
+def clamp(v, a=0.0, b=1.0):
+    return a if v < a else (b if v > b else v)
+
+
+def smooth(x):
+    x = clamp(x)
+    return x * x * (3.0 - 2.0 * x)
+
+
+# --------------------------------------------------------------------------- the scene
+class IntroScene(Scene):
+    uses_background = False
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.t = 0.0
+        self.ready = False
+        self.done = False
+        self.failed = False
+        self.skipping = False
+        self.skip_t = 0.0
+        self.skip_hover = False
+        self.skip_rect = pygame.Rect(WIDTH - 236, HEIGHT - BAR_H + 18, 206, 42)
+        self.prep = None
+        self.sound = None
+        self.channel = None
+        self.strikes = {}            # lightning strike sound effects (optional files)
+        self.strike_fired = set()
+        self.q = 0
+        self.slow_time = 0.0
+        self.ema = 0.012
+        self.rnd = random.Random(2026)
+        self.cine = Cinematic(WIDTH, HEIGHT)
+
+    # ------------------------------------------------------------------ lifecycle
+    def on_enter(self, **kwargs):
+        self.t = 0.0
+        self.ready = False
+        self.done = False
+        self.skipping = False
+        self.strike_fired = set()
+        self.prep = self._prepare()
+
+    def _stop_audio(self, fade_ms=0):
+        for snd in self.strikes.values():
+            try:
+                snd.fadeout(fade_ms) if fade_ms else snd.stop()
+            except Exception:
+                pass
+        try:
+            if self.sound is not None:
+                if fade_ms:
+                    self.sound.fadeout(fade_ms)
+                else:
+                    self.sound.stop()
+        except Exception:
+            pass
+
+    def _finish(self):
+        if self.done:
+            return
+        self.done = True
+        self._stop_audio(0)
+        self.app.goto("menu")
+
+    def _fail(self):
+        """Anything went wrong -> straight to the original main menu."""
+        traceback.print_exc()
+        print("Intro skipped because of an error - starting the main menu.")
+        self.failed = True
+        self.done = True
+        self._stop_audio(0)
+        try:
+            self.app.goto("menu", immediate=True)
+        except Exception:
+            traceback.print_exc()
+
+    def skip(self):
+        if not self.skipping and not self.done:
+            self.skipping = True
+            self.skip_t = 0.0
+            self._stop_audio(350)
+
+    # ------------------------------------------------------------------ events (unchanged skip behaviour)
+    def handle_event(self, event):
+        if self.done:
+            return
+        if event.type == pygame.KEYDOWN:
+            if event.key in (pygame.K_ESCAPE, pygame.K_SPACE, pygame.K_RETURN, pygame.K_KP_ENTER):
+                self.skip()
+        elif event.type == pygame.MOUSEMOTION:
+            self.skip_hover = self.skip_rect.collidepoint(event.pos)
+        elif event.type == pygame.MOUSEBUTTONDOWN and getattr(event, "button", 1) == 1:
+            if self.skip_rect.collidepoint(event.pos):
+                self.skip()
+
+    # ------------------------------------------------------------------ preparation (spread over frames)
+    def _prepare(self):
+        yield
+        self._load_audio()
+        yield
+        for _ in self.cine.prepare():          # the renderer loads / builds its cached surfaces step by step
+            yield
+
+    # ------------------------------------------------------------------ audio (unchanged: same file, same settings rules)
+    def _load_audio(self):
+        try:
+            if os.path.isfile(SCORE_FILE) and pygame.mixer.get_init() and getattr(self.app.audio, "available", False):
+                self.sound = pygame.mixer.Sound(SCORE_FILE)
+        except Exception as exc:
+            print("Intro audio unavailable:", exc)
+            self.sound = None
+        # thunder-strike effects (optional: a missing / broken file just means no strike sound)
+        self.strikes = {}
+        try:
+            if pygame.mixer.get_init() and getattr(self.app.audio, "available", False):
+                for key, path in LIGHTNING_FILES.items():
+                    if os.path.isfile(path):
+                        self.strikes[key] = pygame.mixer.Sound(path)
+        except Exception as exc:
+            print("Lightning sounds unavailable:", exc)
+            self.strikes = {}
+
+    def _sfx_level(self):
+        """Strike volume: follows master volume, the SFX volume and the SFX / mute switches."""
+        st = self.app.save.settings
+        if not st.get("sound", True) or not st.get("sfx", True):
+            return 0.0
+        return clamp(float(st.get("volume", 0.7)) * float(st.get("sfx_volume", 0.9)) * 1.25)
+
+    def _play_strikes(self, t):
+        """Fire each lightning sound on the same frame its flash starts (cues = intro_timeline.LIGHTNING)."""
+        for i, (tc, strength, name) in enumerate(TL.LIGHTNING):
+            if t < tc or i in self.strike_fired:
+                continue
+            self.strike_fired.add(i)
+            snd = self.strikes.get(name)
+            level = self._sfx_level() * (0.45 + 0.55 * strength)
+            if snd is None or level <= 0:
+                continue
+            try:
+                snd.set_volume(clamp(level))
+                snd.play()
+            except Exception as exc:
+                print("Lightning sound failed:", exc)
+
+    def _audio_level(self):
+        st = self.app.save.settings
+        if not st.get("sound", True) or not (st.get("music", True) or st.get("sfx", True)):
+            return 0.0
+        return clamp(float(st.get("volume", 0.7)) * max(float(st.get("music_volume", 0.8)),
+                                                       float(st.get("sfx_volume", 0.9))) * 1.1)
+
+    def _start_audio(self):
+        if self.sound is None:
+            return
+        try:
+            level = self._audio_level()
+            if level > 0:
+                self.sound.set_volume(level)
+                self.channel = self.sound.play()
+        except Exception as exc:
+            print("Intro audio failed:", exc)
+
+    # ------------------------------------------------------------------ update
+    def update(self, dt):
+        if self.done:
+            return
+        try:
+            self._update(dt)
+        except Exception:
+            self._fail()
+
+    def _update(self, dt):
+        if not self.ready:
+            t0 = time.perf_counter()
+            while time.perf_counter() - t0 < 0.012:
+                try:
+                    next(self.prep)
+                except StopIteration:
+                    self.ready = True
+                    self._start_audio()           # picture and music start on the same frame
+                    break
+            return
+        if self.skipping:
+            self.skip_t += dt
+            if self.skip_t >= 0.4:
+                self._finish()
+            return
+        self.t += dt
+        self.cine.update(dt, self.t)
+        self._play_strikes(self.t)
+        if self.t >= DURATION:
+            self._finish()
+
+    # ------------------------------------------------------------------ draw
+    def draw(self, surf):
+        if self.done and not self.failed:
+            surf.fill((0, 0, 0))
+            return
+        t0 = time.perf_counter()
+        try:
+            self._draw(surf)
+        except Exception:
+            surf.fill((0, 0, 0))
+            self._fail()
+            return
+        # adaptive quality: drop a tier when frames take too long (keeps 60 FPS on slower machines)
+        dt = time.perf_counter() - t0
+        self.ema = self.ema * 0.9 + dt * 0.1
+        if self.ready and not self.skipping and self.ema > 0.0155 and self.q < QUALITY_TIERS - 1:
+            self.slow_time += 1.0 / 60.0
+            if self.slow_time > 0.5:
+                self.q += 1
+                self.slow_time = 0.0
+                self.ema = 0.010
+        else:
+            self.slow_time = 0.0
+
+    def _draw(self, surf):
+        if not self.ready:
+            surf.fill((0, 0, 0))
+            return
+        t = self.t
+        self.cine.draw(surf, t, self.q)
+        if self.skipping:
+            v = int(255 * (1.0 - smooth(self.skip_t / 0.38)))
+            surf.fill((v, v, v), special_flags=pygame.BLEND_RGB_MULT)
+        else:
+            self._draw_skip(surf, t)
+
+    def _draw_skip(self, surf, t):
+        a = smooth((t - 0.6) / 0.6)
+        if a <= 0.01:
+            return
+        r = self.skip_rect
+        btn = pygame.Surface((r.w, r.h), pygame.SRCALPHA)
+        hov = self.skip_hover
+        pygame.draw.rect(btn, (40, 30, 10, 200) if hov else (14, 14, 24, 170), (0, 0, r.w, r.h), border_radius=8)
+        pygame.draw.rect(btn, (255, 214, 120, 255) if hov else (190, 150, 70, 230), (0, 0, r.w, r.h), 2, border_radius=8)
+        f = _font(20)
+        label = f.render("SKIP INTRO", True, (255, 236, 190) if hov else (226, 210, 170))
+        btn.blit(label, (18, (r.h - label.get_height()) // 2))
+        ax = r.w - 40
+        for i in range(2):
+            pygame.draw.polygon(btn, (255, 214, 120), [(ax + i * 11, 12), (ax + i * 11 + 9, r.h // 2), (ax + i * 11, r.h - 12)])
+        btn.set_alpha(int(255 * a))
+        surf.blit(btn, r.topleft)
+
+
+# --------------------------------------------------------------------------- public API (unchanged)
+def intro_enabled():
+    if os.environ.get("MAZE_SKIP_INTRO", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    if "--no-intro" in sys.argv[1:]:
+        return False
+    return True
+
+
+def maybe_create_intro(app):
+    """Return an IntroScene (once per launch) or None when the intro is disabled."""
+    global _played
+    if _played or not intro_enabled():
+        return None
+    _played = True
+    return IntroScene(app)
